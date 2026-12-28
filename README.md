@@ -248,7 +248,7 @@ cars global-info
 - **`cars project webui-config:delete <key> [nameOrIndex]`** : Delete a config key.  
 - **`cars project billing-stats [nameOrIndex]`** : View billing stats, with `--start`, `--end`, `--type`.  
 - **`cars project topup [nameOrIndex]`** : Top up project balance, optional `--amount`.  
-- **`cars project ensure-balance [nameOrIndex] --min <sats> [--topup-to <sats>]`** : Non-interactive CI/CD balance guard. Fails when the project is below `--min`, or tops up through CARS accounting to `--topup-to` before continuing. Paid top-up retries reconcile against the project balance so CI can recover from ambiguous response-read failures without blindly replaying paid requests.
+- **`cars project ensure-balance [nameOrIndex] --min <sats> [--topup-to <sats>]`** : Non-interactive CI/CD balance guard. For cash-funded projects it fails when the project is below `--min`, or tops up through CARS accounting to `--topup-to` before continuing. Paid top-up retries reconcile against the project balance so CI can recover from ambiguous response-read failures without blindly replaying paid requests.
 - **`cars project delete [nameOrIndex]`** : Delete project (confirmation required, or use `--force`).
 
 **Release Management**  
@@ -279,7 +279,15 @@ cars global-info
 
 ## Authentication compatibility
 
-CARS CLI 1.2.34 requires SDK 2.8.2 and Wallet Toolbox Client 2.14.0 or newer.
+From 1.2.35, the release guard, low-balance prompt and automated top-up use
+the authenticated project billing policy. If the node reports
+`billing.disabled` or `billing.fundingExempt` as true, publishing can continue
+without funding. The CLI reports `CARS_BALANCE_READY balance=<actual> fundingExempt=true`
+and leaves historical cash balances untouched. A negative balance on an
+older node still fails the upload check. Manual top-ups remain available on
+active plans, including plans with remaining service credits.
+
+CARS CLI 1.2.35 requires SDK 2.8.2 and Wallet Toolbox Client 2.14.0 or newer.
 Authentication uses the SDK handshake and bounded native fetch transport directly.
 The obsolete prototype handshake workaround and curl/axios auth adapters have
 been removed: they relied on SDK internals and could bypass redirect and response
