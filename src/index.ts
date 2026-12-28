@@ -248,6 +248,10 @@ interface ProjectInfo {
   };
   billing: {
     balance: number;
+    disabled?: boolean;
+    fundingExempt?: boolean;
+    serviceCreditSats?: number;
+    discountBps?: number;
   };
   sslEnabled: boolean;
   customDomains: {
@@ -1566,7 +1570,12 @@ async function showProjectInfo(config: CARSConfig) {
   console.log(chalk.magentaBright(`\nProject "${info.name}" (ID: ${info.id}) Info:`));
   const table = new Table();
   table.push(['Network', info.network]);
-  table.push(['Balance', info.billing.balance.toString()]);
+  const funding = projectFunding(info, config.projectID);
+  table.push(['Balance', funding.balance.toString()]);
+  if (funding.disabled) table.push(['Billing', 'Disabled by node operator']);
+  else if (funding.exempt) table.push(['Funding', 'No top-up required']);
+  if (info.billing.serviceCreditSats) table.push(['Service credit', info.billing.serviceCreditSats + ' sats']);
+  if (info.billing.discountBps) table.push(['Discount', (info.billing.discountBps / 100) + '%']);
   table.push(['Online', info.status.online ? 'Yes' : 'No']);
   table.push(['Last Checked', new Date(info.status.lastChecked).toLocaleString()]);
   table.push(['Current Deployment', info.status.deploymentId || 'None']);
@@ -1583,7 +1592,7 @@ async function showProjectInfo(config: CARSConfig) {
   }
 
   // Prompt to top up if balance is low
-  if (info.billing.balance < 50000) {
+  if (!funding.exempt && funding.balance < 50000) {
     console.log(chalk.yellow('⚠ Your balance is low. Consider topping up to prevent disruptions.'));
     const { confirm } = await inquirer.prompt([
       {
@@ -1614,21 +1623,32 @@ async function getProjectInfoWithClient(client: AuthFetch, config: CARSConfig): 
   return await requiredRequest<ProjectInfo>(client, config.CARSCloudURL, `/api/v1/project/${config.projectID}/info`, {}, 'Project info');
 }
 
-async function getProjectBalanceWithClient(client: AuthFetch, config: CARSConfig): Promise<number> {
-  const info = await getProjectInfoWithClient(client, config);
-  return Number(info.billing?.balance ?? 0);
+// Only trust explicit booleans from the authenticated response for this project.
+// An older node returns only balance, which retains the original cash guard.
+export function projectFunding(info: ProjectInfo, projectId: string) {
+  if (!projectId || typeof info.id !== 'string' || info.id.toLowerCase() !== projectId.toLowerCase()) {
+    throw new Error('Billing response does not match the requested project.');
+  }
+  const raw = info.billing?.balance;
+  const balance = Number(raw);
+  if ((typeof raw !== 'number' && (typeof raw !== 'string' || !String(raw).trim())) || !Number.isFinite(balance)) {
+    throw new Error('Invalid project balance.');
+  }
+  const disabled = info.billing.disabled === true;
+  return { balance, disabled, exempt: disabled || info.billing.fundingExempt === true };
 }
 
-async function assertProjectBalanceAtLeast(config: CARSConfig, minBalance: number): Promise<ProjectInfo> {
-  const info = await getProjectInfo(config);
-  const balance = Number(info.billing?.balance ?? 0);
-  if (balance < minBalance) {
+export async function assertProjectBalanceAtLeast(config: CARSConfig, minBalance: number, read = getProjectInfo): Promise<ProjectInfo> {
+  const info = await read(config);
+  const { balance, exempt } = projectFunding(info, config.projectID);
+  if (!exempt && balance < minBalance) {
     throw new Error(`Project ${info.id} balance is ${balance} sats; at least ${minBalance} sats are required. Run \`cars project ensure-balance --min ${minBalance} --topup-to <target>\` or \`cars project topup --amount <sats>\`.`);
   }
   return info;
 }
 
-async function ensureProjectBalance(config: CARSConfig, minBalance: number, topUpTo?: number) {
+export async function ensureProjectBalance(config: CARSConfig, minBalance: number, topUpTo?: number,
+  read = getProjectInfo, pay = topUpProjectBalanceByAmount) {
   if (minBalance < 1) {
     throw new Error('--min must be at least 1 satoshi.');
   }
@@ -1636,36 +1656,26 @@ async function ensureProjectBalance(config: CARSConfig, minBalance: number, topU
     throw new Error('--topup-to must be greater than or equal to --min.');
   }
 
-  let info = await getProjectInfo(config);
-  let balance = Number(info.billing?.balance ?? 0);
-  console.log(`CARS project balance: ${balance} sats`);
+  let info = await read(config);
+  let funding = projectFunding(info, config.projectID);
+  console.log(`CARS project balance: ${funding.balance} sats`);
 
-  if (balance >= minBalance) {
-    console.log(chalk.green(`✅ Project balance is at least ${minBalance} sats.`));
-    console.log(`CARS_BALANCE_READY balance=${balance}`);
-    return;
+  if (!funding.exempt && funding.balance < minBalance) {
+    if (topUpTo === undefined) {
+      throw new Error(`Project ${info.id} balance is ${funding.balance} sats; at least ${minBalance} sats are required.`);
+    }
+    const topUpAmount = topUpTo - funding.balance;
+    console.log(chalk.yellow(`Project balance is below ${minBalance} sats; topping up ${topUpAmount} sats to target ${topUpTo}.`));
+    await pay(config, topUpAmount, topUpTo);
+    info = await read(config);
+    funding = projectFunding(info, config.projectID);
+    if (!funding.exempt && funding.balance < minBalance) {
+      throw new Error(`Project ${info.id} balance is still ${funding.balance} sats after top-up; at least ${minBalance} sats are required.`);
+    }
   }
 
-  if (topUpTo === undefined) {
-    throw new Error(`Project ${info.id} balance is ${balance} sats; at least ${minBalance} sats are required.`);
-  }
-
-  const topUpAmount = topUpTo - balance;
-  if (topUpAmount <= 0) {
-    throw new Error(`Project ${info.id} balance is ${balance} sats and cannot be raised to ${topUpTo} sats.`);
-  }
-
-  console.log(chalk.yellow(`Project balance is below ${minBalance} sats; topping up ${topUpAmount} sats to target ${topUpTo}.`));
-  await topUpProjectBalanceByAmount(config, topUpAmount, topUpTo);
-
-  info = await getProjectInfo(config);
-  balance = Number(info.billing?.balance ?? 0);
-  if (balance < minBalance) {
-    throw new Error(`Project ${info.id} balance is still ${balance} sats after top-up; at least ${minBalance} sats are required.`);
-  }
-
-  console.log(chalk.green(`✅ Project balance is now ${balance} sats.`));
-  console.log(`CARS_BALANCE_READY balance=${balance}`);
+  if (funding.exempt) console.log('The node reports that no top-up is required for this project.');
+  console.log(`CARS_BALANCE_READY balance=${funding.balance}${funding.exempt ? ' fundingExempt=true' : ''}`);
 }
 
 /**
@@ -1697,8 +1707,12 @@ async function topUpProjectBalanceByAmount(config: CARSConfig, amount: number, t
     process.exit(1);
   }
   const client = await buildAuthFetch(config);
+  const readFunding = async () => projectFunding(await getProjectInfoWithClient(client, config), config.projectID);
+  const funding = await readFunding();
+  if (targetBalance !== undefined && funding.exempt) return;
+  if (funding.disabled) throw new Error('The node operator has disabled billing for this project.');
+  const startingBalance = funding.balance;
   const chunkSize = await getTopUpChunkSize(client, config);
-  const startingBalance = await getProjectBalanceWithClient(client, config);
   const finalTargetBalance = Math.max(targetBalance ?? startingBalance + amount, startingBalance);
   const targetCredit = finalTargetBalance - startingBalance;
   let credited = 0;
@@ -1728,7 +1742,10 @@ async function topUpProjectBalanceByAmount(config: CARSConfig, amount: number, t
 
       console.error(chalk.yellow(`Top-up payment response failed transiently; reconciling project balance before retrying: ${formatError(error)}`));
       await sleep(WALLET_STORAGE_RETRY_DELAY_MS * (stalledAttempts + 1));
-      const reconciledBalance = await getProjectBalanceWithClient(client, config);
+      const current = await readFunding();
+      if (targetBalance !== undefined && current.exempt) return;
+      if (current.disabled) throw new Error('Billing disabled during top-up. Check the ledger before retrying.');
+      const reconciledBalance = current.balance;
       const reconciledCredit = Math.max(0, reconciledBalance - observedBalance);
 
       if (reconciledCredit > 0) {
@@ -3360,7 +3377,7 @@ projectCommand
   .option('--storage <storage>', 'Wallet storage to use with CARS')
   .requiredOption('--min <sats>', 'Minimum balance required in satoshis')
   .option('--topup-to <sats>', 'Top up to this balance when current balance is below --min')
-  .description('Fail unless the project has enough balance, optionally topping up non-interactively')
+  .description('Check upload funding and optionally top up cash unless the node reports a funding exemption')
   .action(async (nameOrIndex, options) => {
     if (options.key) {
       await remakeWallet(options.key, options.network, options.storage)
