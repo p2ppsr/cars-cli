@@ -287,7 +287,17 @@ and leaves historical cash balances untouched. A negative balance on an
 older node still fails the upload check. Manual top-ups remain available on
 active plans, including plans with remaining service credits.
 
-CARS CLI 1.2.35 requires SDK 2.8.2 and Wallet Toolbox Client 2.14.0 or newer.
+CARS CLI 1.2.36 uses SDK 4.6.0 and Wallet Toolbox Client 3.2.1 on Node 22 or newer.
+The CLI requires mutual authentication for private CARS API calls. Only a
+project top-up can authorize a payment, after an authenticated quote supplies
+a positive limit in satoshis. A missing or invalid quote stops the top-up.
+If the SDK reports an uncertain submission, the CLI checks the balance and
+stops unless the full chunk has been credited. Check the wallet and project
+ledger before retrying an unresolved top-up.
+Wallet storage authentication, registration and project reads cannot approve
+a payment. Public probes and signed artifact uploads use their existing HTTP
+endpoints.
+
 Authentication uses the SDK handshake and bounded native fetch transport directly.
 The obsolete prototype handshake workaround and curl/axios auth adapters have
 been removed: they relied on SDK internals and could bypass redirect and response

@@ -9,14 +9,14 @@ import { pathToFileURL } from 'url';
 import { spawnSync } from 'child_process';
 import chalk from 'chalk';
 import inquirer from 'inquirer';
-import { AuthFetch, HexString, KeyDeriver, PrivateKey, WalletClient, WalletInterface, WalletNetwork } from '@bsv/sdk';
+import { AuthFetch, HexString, KeyDeriver, PaymentTransportError, PrivateKey, WalletClient, WalletInterface, WalletNetwork } from '@bsv/sdk';
 import ora from 'ora';
 import Table from 'cli-table3';
 import { Agent, setGlobalDispatcher } from 'undici';
 
 // Set up an RNG
 import * as crypto from 'crypto'
-import { PrivilegedKeyManager, Services, StorageClient, Wallet, WalletSigner, WalletStorageManager } from '@bsv/wallet-toolbox-client';
+import { Services, StorageClient, Wallet, WalletSigner, WalletStorageManager } from '@bsv/wallet-toolbox-client';
 global.self = { crypto } as any
 
 const isWindows = process.platform === 'win32'
@@ -25,6 +25,14 @@ const npmCmd = isWindows ? 'npm.cmd' : 'npm'
 // Create a Wallet Client and AuthFetch
 let walletClient: WalletInterface = new WalletClient('auto', 'localhost')
 let authFetch = new AuthFetch(walletClient);
+
+// StorageClient owns its own AuthFetch. Authenticate with the same wallet,
+// but never let a storage HTTP challenge create a payment on its behalf.
+export class StorageAuthWallet extends WalletClient {
+  override async createAction(): Promise<never> {
+    throw new Error('CARS does not authorize automatic wallet storage payments.');
+  }
+}
 
 const remakeWallet = async (key: HexString, network: WalletNetwork = 'mainnet', storage?: string) => {
   const normalizedKey = normalizePrivateKey(key);
@@ -83,7 +91,7 @@ const remakeWallet = async (key: HexString, network: WalletNetwork = 'mainnet', 
 
     await retryOperation('Wallet storage remote availability', async () => {
       console.log(chalk.cyan('Checking CARS wallet storage remote availability...'));
-      const candidate = new StorageClient(wallet, storageUrl);
+      const candidate = new StorageClient(new StorageAuthWallet(wallet), storageUrl);
       const restoreFetchTrace = installStorageFetchTrace(storageUrl);
       try {
         await candidate.makeAvailable();
@@ -118,7 +126,7 @@ const remakeWallet = async (key: HexString, network: WalletNetwork = 'mainnet', 
     const message = [
       `Wallet storage setup failed for CARS wallet identity ${identityKey}.`,
       `Storage: ${storageUrl}.`,
-      'Keep this release key and repair the underlying wallet setup, usually by funding the identity when paid storage setup or SHIP/SLAP advertisement issuance reports insufficient funds.'
+      'Keep this release key and check the storage error before retrying. Storage authentication does not authorize payments.'
     ].join(' ');
     throw new CARSRequestError(message, { retryable: isRetryableError(error), body: { message }, cause: error });
   }
@@ -413,7 +421,7 @@ function isRetryableStatus(status?: number) {
 }
 
 function isRetryableError(error: any) {
-  if (error instanceof CARSRequestError) return error.retryable;
+  if (error instanceof CARSRequestError || error instanceof PaymentTransportError) return error.retryable;
   if (error?.response?.status) return isRetryableStatus(error.response.status);
   const code = error?.code || error?.cause?.code;
   return ['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_SOCKET'].includes(code) ||
@@ -473,14 +481,22 @@ async function parseFetchResponse(response: any) {
   }
 }
 
-async function authFetchJson<T = any>(
+async function requiredRequest<T = any>(
   client: AuthFetch,
-  url: string,
-  init: any,
-  contextMsg: string,
-  retryOptions: RetryOptions = {}
+  baseUrl: string,
+  endpoint: string,
+  data: unknown,
+  contextMsg = `Request to ${endpoint}`,
+  retryOptions: RetryOptions & { allowPayments?: boolean } = {}
 ): Promise<T> {
-  const attempts = retryOptions.attempts || REQUEST_RETRIES;
+  const url = `${normalizeBaseUrl(baseUrl)}${endpoint}`;
+  // A 402 must never authorize an incidental payment. Only a top-up can
+  // opt in, and a lost response must go through balance reconciliation.
+  const allowPayments = retryOptions.allowPayments === true;
+  if (allowPayments && !/^\/api\/v1\/project\/[a-f0-9]{32}\/pay$/i.test(endpoint)) {
+    throw new CARSRequestError('Payments require a valid project top-up endpoint.');
+  }
+  const attempts = allowPayments ? 1 : retryOptions.attempts || REQUEST_RETRIES;
   const timeoutMs = retryOptions.timeoutMs || REQUEST_TIMEOUT_MS;
   const retryDelayMs = retryOptions.retryDelayMs || 2000;
   let lastError: any;
@@ -489,7 +505,15 @@ async function authFetchJson<T = any>(
     const controller = new AbortController();
     try {
       const response = await runWithTimeout(
-        client.fetch(url, { ...init, signal: controller.signal }),
+        client.fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(data),
+          signal: controller.signal,
+          requireMutualAuth: true,
+          allowPayments,
+          paymentRetryAttempts: 1
+        }),
         timeoutMs,
         `${contextMsg} timed out after ${timeoutMs}ms`
       );
@@ -647,13 +671,7 @@ async function ensureRegistered(carsConfig: CARSConfig) {
     return
   }
   try {
-    await authFetchJson(authFetch, `${baseUrl}/api/v1/register`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json'
-      },
-      body: '{}'
-    }, 'Registration');
+    await requiredRequest(authFetch, baseUrl, '/api/v1/register', {}, 'Registration');
     registrations[baseUrl] = true
   } catch (error: any) {
     handleRequestError(error, 'Registration failed');
@@ -1107,27 +1125,11 @@ function findLatestArtifact(): string {
 
 async function safeRequest<T = any>(client: AuthFetch, baseUrl: string, endpoint: string, data: any): Promise<T | undefined> {
   try {
-    return await authFetchJson<T>(client, `${normalizeBaseUrl(baseUrl)}${endpoint}`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify(data)
-    }, `Request to ${endpoint}`);
+    return await requiredRequest<T>(client, baseUrl, endpoint, data);
   } catch (error: any) {
     handleRequestError(error, `Request to ${endpoint} failed`);
     return undefined;
   }
-}
-
-async function requiredRequest<T = any>(client: AuthFetch, baseUrl: string, endpoint: string, data: any, contextMsg?: string, retryOptions: RetryOptions = {}): Promise<T> {
-  return await authFetchJson<T>(client, `${normalizeBaseUrl(baseUrl)}${endpoint}`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json'
-    },
-    body: JSON.stringify(data)
-  }, contextMsg || `Request to ${endpoint}`, retryOptions);
 }
 
 /**
@@ -1616,7 +1618,7 @@ async function getProjectInfo(config: CARSConfig): Promise<ProjectInfo> {
   return await getProjectInfoWithClient(client, config);
 }
 
-async function getProjectInfoWithClient(client: AuthFetch, config: CARSConfig): Promise<ProjectInfo> {
+export async function getProjectInfoWithClient(client: AuthFetch, config: CARSConfig): Promise<ProjectInfo> {
   if (!config.projectID) {
     throw new Error('No project ID set.');
   }
@@ -1694,11 +1696,12 @@ async function topUpProjectBalance(config: CARSConfig) {
 }
 
 async function getTopUpChunkSize(client: AuthFetch, config: CARSConfig): Promise<number> {
-  if (!config.projectID) return TOPUP_CHUNK_SATS;
-  const quote = await safeRequest<any>(client, config.CARSCloudURL, `/api/v1/project/${config.projectID}/pay/quote`, {});
-  const data = extractData<any>(quote);
-  const maxAmount = parsePositiveInt(String(data?.maxAmount || ''), TOPUP_CHUNK_SATS);
-  return Math.max(1, Math.min(maxAmount, TOPUP_CHUNK_SATS));
+  const quote = await requiredRequest(client, config.CARSCloudURL, `/api/v1/project/${config.projectID}/pay/quote`, {}, 'Top-up quote');
+  const { maxAmount, currency } = extractData(quote) ?? {};
+  if (!Number.isSafeInteger(maxAmount) || maxAmount < 1 || (currency !== undefined && currency !== 'satoshis')) {
+    throw new CARSRequestError('Invalid project top-up quote.');
+  }
+  return Math.min(maxAmount, TOPUP_CHUNK_SATS);
 }
 
 async function topUpProjectBalanceByAmount(config: CARSConfig, amount: number, targetBalance?: number) {
@@ -1706,7 +1709,10 @@ async function topUpProjectBalanceByAmount(config: CARSConfig, amount: number, t
     console.error(chalk.red('❌ No project ID set.'));
     process.exit(1);
   }
-  const client = await buildAuthFetch(config);
+  return topUpProjectBalanceWithClient(await buildAuthFetch(config), config, amount, targetBalance);
+}
+
+export async function topUpProjectBalanceWithClient(client: AuthFetch, config: CARSConfig, amount: number, targetBalance?: number) {
   const readFunding = async () => projectFunding(await getProjectInfoWithClient(client, config), config.projectID);
   const funding = await readFunding();
   if (targetBalance !== undefined && funding.exempt) return;
@@ -1729,7 +1735,7 @@ async function topUpProjectBalanceByAmount(config: CARSConfig, amount: number, t
         `/api/v1/project/${config.projectID}/pay`,
         { amount: chunk },
         `Top up ${chunk} sats`,
-        { attempts: 1 }
+        { allowPayments: true }
       );
       const data = extractData<any>(result);
       const creditedChunk = Number(data?.amount || chunk);
@@ -1738,16 +1744,22 @@ async function topUpProjectBalanceByAmount(config: CARSConfig, amount: number, t
       stalledAttempts = 0;
       console.log(chalk.green(`✅ Credited ${creditedChunk} sats (${credited}/${targetCredit}).`));
     } catch (error: any) {
-      if (!isRetryableError(error)) throw error;
+      // SDK 4 reports an uncertain submission separately from a failed
+      // connection. An unchanged balance cannot rule out a late credit.
+      const unknown = error instanceof PaymentTransportError && error.code === 'ERR_PAYMENT_OUTCOME_UNKNOWN';
+      if (!unknown && !isRetryableError(error)) throw error;
 
-      console.error(chalk.yellow(`Top-up payment response failed transiently; reconciling project balance before retrying: ${formatError(error)}`));
-      await sleep(WALLET_STORAGE_RETRY_DELAY_MS * (stalledAttempts + 1));
+      console.error(chalk.yellow(`Top-up response failed. Reconciling project balance: ${formatError(error)}`));
+      if (!unknown) await sleep(WALLET_STORAGE_RETRY_DELAY_MS * (stalledAttempts + 1));
       const current = await readFunding();
       if (targetBalance !== undefined && current.exempt) return;
       if (current.disabled) throw new Error('Billing disabled during top-up. Check the ledger before retrying.');
       const reconciledBalance = current.balance;
       const reconciledCredit = Math.max(0, reconciledBalance - observedBalance);
 
+      if (unknown && reconciledCredit < chunk) {
+        throw new CARSRequestError('Payment outcome unknown. Check the wallet and project ledger before retrying.', { cause: error });
+      }
       if (reconciledCredit > 0) {
         credited += reconciledCredit;
         observedBalance = reconciledBalance;
@@ -1838,15 +1850,7 @@ async function setupGitHubActionsWizard(config: CARSConfig) {
     await remakeWallet(newKeyHex, config.network as WalletNetwork);
 
     // Make a benign, authenticated call to ensure the user is created on the server
-    const registrationResponse = await authFetch.fetch(`${config.CARSCloudURL}/api/v1/register`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: '{}'
-    });
-    if (!registrationResponse.ok) {
-      const errorBody = await registrationResponse.text();
-      throw new Error(`Registration call failed with status ${registrationResponse.status}: ${errorBody}`);
-    }
+    await requiredRequest(authFetch, config.CARSCloudURL, '/api/v1/register', {}, 'Register new key', { attempts: 1 });
 
     spinner.succeed('✅ New key registered with CARS Cloud.');
   } catch (error) {
@@ -2266,17 +2270,8 @@ async function triggerAdminEndpoint(config: CARSConfig, endpoint: 'syncAdvertise
       : `/api/v1/project/${config.projectID}/admin/evictOutpoint`;
   const spinner = ora(`Triggering admin endpoint: ${endpoint}...`).start();
   try {
-    let resp = await client.fetch(`${config.CARSCloudURL}${route}`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json'
-      },
-      body: endpoint === 'evictOutpoint' ? JSON.stringify({
-        txid,
-        outputIndex: Number(outputIndex)
-      }) : '{}'
-    });
-    resp = await resp.json()
+    const data = endpoint === 'evictOutpoint' ? { txid, outputIndex: Number(outputIndex) } : {};
+    const resp = await requiredRequest(client, config.CARSCloudURL, route, data, endpoint, { attempts: 1 });
     spinner.succeed(`✅ ${endpoint} responded: ${JSON.stringify(resp)}`);
   } catch (error: any) {
     spinner.fail(`❌ ${endpoint} failed.`);
@@ -2456,14 +2451,7 @@ async function projectMenu() {
       await ensureRegistered({ provider: 'CARS', CARSCloudURL: chosenURL, name: 'CARS' });
       let result: { projects: ProjectListing[] };
       try {
-        const res = await authFetch.fetch(`${chosenURL}/api/v1/project/list`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json'
-          },
-          body: '{}'
-        });
-        result = await res.json()
+        result = await requiredRequest(authFetch, chosenURL, '/api/v1/project/list', {}, 'List projects', { attempts: 1 });
         printProjectList(result.projects);
       } catch (e: any) {
         handleRequestError(e, 'Failed to list projects');
@@ -2989,14 +2977,7 @@ projectCommand
     const chosenURL = await chooseCARSCloudURL(info, nameOrIndex);
     await ensureRegistered({ provider: 'CARS', CARSCloudURL: chosenURL, name: 'CARS' });
     try {
-      const result = await authFetch.fetch(`${chosenURL}/api/v1/project/list`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json'
-        },
-        body: '{}'
-      });
-      const resultJson = await result.json()
+      const resultJson = await requiredRequest(authFetch, chosenURL, '/api/v1/project/list', {}, 'List projects', { attempts: 1 });
       printProjectList(resultJson.projects);
     } catch (e: any) {
       handleRequestError(e, 'Failed to list projects');
