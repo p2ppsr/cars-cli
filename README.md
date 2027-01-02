@@ -248,7 +248,7 @@ cars global-info
 - **`cars project webui-config:delete <key> [nameOrIndex]`** : Delete a config key.  
 - **`cars project billing-stats [nameOrIndex]`** : View billing stats, with `--start`, `--end`, `--type`.  
 - **`cars project topup [nameOrIndex]`** : Top up project balance, optional `--amount`.  
-- **`cars project ensure-balance [nameOrIndex] --min <sats> [--topup-to <sats>]`** : Non-interactive CI/CD balance guard. For cash-funded projects it fails when the project is below `--min`, or tops up through CARS accounting to `--topup-to` before continuing. Paid top-up retries reconcile against the project balance so CI can recover from ambiguous response-read failures without blindly replaying paid requests.
+- **`cars project ensure-balance [nameOrIndex] --min <sats> [--topup-to <sats>]`** : Non-interactive CI/CD balance guard. For cash-funded projects it fails when the project is below `--min`, or tops up through CARS accounting to `--topup-to` before continuing. After an ambiguous result, the CLI checks the project balance without issuing a replacement payment.
 - **`cars project delete [nameOrIndex]`** : Delete project (confirmation required, or use `--force`).
 
 **Release Management**  
@@ -287,7 +287,18 @@ and leaves historical cash balances untouched. A negative balance on an
 older node still fails the upload check. Manual top-ups remain available on
 active plans, including plans with remaining service credits.
 
-CARS CLI 1.2.35 requires SDK 2.8.2 and Wallet Toolbox Client 2.14.0 or newer.
+CARS CLI 1.2.36 uses SDK 4.6.0 and Wallet Toolbox Client 3.2.1 on Node 22 or newer.
+The CLI requires mutual authentication for private CARS API calls. Only a
+project top-up can authorize a payment, after an authenticated quote supplies
+a positive limit in satoshis. A missing or invalid quote stops the top-up.
+Each payment must match the quoted recipient and the exact amount authorized
+for that chunk. The CLI stops on a partial credit. After a timeout, transient HTTP error or uncertain SDK
+submission, it checks the balance and sends no further payments. Check the
+wallet and project ledger before retrying an unresolved top-up.
+Wallet storage authentication, registration and project reads cannot approve
+a payment. Public probes and signed artifact uploads use their existing HTTP
+endpoints.
+
 Authentication uses the SDK handshake and bounded native fetch transport directly.
 The obsolete prototype handshake workaround and curl/axios auth adapters have
 been removed: they relied on SDK internals and could bypass redirect and response
